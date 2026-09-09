@@ -1,0 +1,23 @@
+[package]
+name = "parsleywm"
+version = "0.1.0"
+edition = "2024"
+description = "A small X11 tiling window manager with a persistent layout tree"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0"
+env_logger = { version = "0.11", default-features = false, features = ["humantime"] }
+log = "0.4"
+libc = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
+x11rb = "0.13"
+xkbcommon = { version = "0.9", default-features = false }
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[lints.rust]
+elided_lifetimes_in_paths = "deny"

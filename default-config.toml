@@ -1,0 +1,64 @@
+border_width = 2
+editor_modifier = "Mod4"
+floating_classes = []
+gap = 6
+minimum_window_size = 32
+workspaces = ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
+
+[colors]
+background = "#282a36"
+border = "#44475a"
+divider = "#ffb86c"
+drop_target = "#8be9fd"
+empty_leaf = "#6272a4"
+focused_border = "#bd93f9"
+hovered_leaf = "#f1fa8c"
+occupied_leaf = "#50fa7b"
+
+[drag]
+assign_tiled = "Button1"
+move_floating = "Button1"
+resize_divider = "Button1"
+resize_floating = "Button3"
+
+[startup]
+always = []
+once = []
+
+[bindings]
+# Workspace numbers are one-based positions in the list above.
+"Mod4+1" = { workspace = 1 }
+"Mod4+2" = { workspace = 2 }
+"Mod4+3" = { workspace = 3 }
+"Mod4+4" = { workspace = 4 }
+"Mod4+5" = { workspace = 5 }
+"Mod4+6" = { workspace = 6 }
+"Mod4+7" = { workspace = 7 }
+"Mod4+8" = { workspace = 8 }
+"Mod4+9" = { workspace = 9 }
+
+"Mod4+Shift+1" = { send_to_workspace = 1 }
+"Mod4+Shift+2" = { send_to_workspace = 2 }
+"Mod4+Shift+3" = { send_to_workspace = 3 }
+"Mod4+Shift+4" = { send_to_workspace = 4 }
+"Mod4+Shift+5" = { send_to_workspace = 5 }
+"Mod4+Shift+6" = { send_to_workspace = 6 }
+"Mod4+Shift+7" = { send_to_workspace = 7 }
+"Mod4+Shift+8" = { send_to_workspace = 8 }
+"Mod4+Shift+9" = { send_to_workspace = 9 }
+
+"Mod4+Left" = "focus-left"
+"Mod4+Down" = "focus-down"
+"Mod4+Up" = "focus-up"
+"Mod4+Right" = "focus-right"
+
+"Mod4+Button2" = "delete-empty-leaf"
+"Mod4+Shift+Button2" = "delete-leaf"
+"Mod4+Shift+Button1" = "split-columns"
+"Mod4+Shift+Button3" = "split-rows"
+"Mod4+f" = "toggle-fullscreen"
+"Mod4+Space" = "toggle-floating"
+"Mod4+q" = "quit"
+"Mod4+w" = "kill"
+
+"Mod4+Return" = { exec = ["xterm"] }

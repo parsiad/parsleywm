@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+from shutil import which
+from tempfile import TemporaryDirectory
+
+_DEV_DIR = Path(__file__).resolve().parent
+_ROOT = _DEV_DIR.parent
+
+
+def _stop(process: subprocess.Popen[str] | None) -> None:
+    if process is not None and process.poll() is None:
+        process.terminate()
+        process.wait()
+
+
+def _main(config_home: str) -> int:
+    target = _ROOT / "target"
+    build = ["cargo", "build", "--bin", "parsleywm", "--target-dir", str(target)]
+    if subprocess.run(build, check=False, cwd=_ROOT).returncode:
+        return 1
+
+    # Xephyr selects a free display and reports it only after it is ready.
+    server = subprocess.Popen(
+        [
+            "Xephyr",
+            "-displayfd",
+            "1",
+            "-screen",
+            "1920x1080",
+            "-sw-cursor",
+            "-noreset",
+            "-nolisten",
+            "tcp",
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    wm = None
+    bar = None
+    try:
+        assert server.stdout is not None
+        number = server.stdout.readline().strip()
+        if not number.isdecimal():
+            sys.exit("Xephyr failed to start")
+        display = f":{number}"
+        # Load the embedded development defaults, including their empty startup list.
+        env = {**os.environ, "DISPLAY": display, "XDG_CONFIG_HOME": config_home}
+        env.setdefault("RUST_LOG", "parsleywm=debug")
+        polybar = which("polybar")
+        if not polybar:
+            print(
+                "Polybar is unavailable, starting without the workspace bar.",
+                file=sys.stderr,
+                flush=True,
+            )
+        print(
+            f"Launch test clients from another terminal, e.g. DISPLAY={display} glxgears &",
+            file=sys.stderr,
+            flush=True,
+        )
+        print(
+            "In Xephyr, press Ctrl+Shift to toggle grabbing the keyboard and mouse",
+            file=sys.stderr,
+            flush=True,
+        )
+        while server.poll() is None:
+            wm = subprocess.Popen(
+                [target / "debug/parsleywm"],
+                env=env,
+                cwd=_ROOT,
+                text=True,
+                start_new_session=True,
+            )
+            if polybar and (bar is None or bar.poll() is not None):
+                bar = subprocess.Popen(
+                    [polybar, "-c", _DEV_DIR / "polybar.ini", "dev"],
+                    env=env,
+                    text=True,
+                    start_new_session=True,
+                )
+            while server.poll() is None:
+                line = input(
+                    "Press ENTER to rebuild and restart and CTRL+C or CTRL+D to quit > "
+                )
+                if (
+                    not line.strip()
+                    and subprocess.run(build, check=False, cwd=_ROOT).returncode == 0
+                ):
+                    break
+            _stop(wm)
+        return server.returncode or 0
+    except (KeyboardInterrupt, EOFError):
+        print()
+        return 0
+    finally:
+        _stop(bar)
+        _stop(wm)
+        _stop(server)
+
+
+if __name__ == "__main__":
+    with TemporaryDirectory(prefix="parsleywm-config-") as config_home:
+        raise SystemExit(_main(config_home))
