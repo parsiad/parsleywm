@@ -13,6 +13,23 @@ use crate::x11::X11;
 const NORMAL_STATE: u32 = 1;
 const ICONIC_STATE: u32 = 3;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WindowType {
+    Normal,
+    Dialog,
+    Dock,
+}
+
+impl WindowType {
+    // Clients list their preferred type first, followed by fallbacks.
+    fn from_atoms(types: &[Atom], supported: &[(Atom, Self)]) -> Self {
+        types
+            .iter()
+            .find_map(|atom| supported.iter().find(|(id, _)| id == atom).map(|(_, kind)| *kind))
+            .unwrap_or(Self::Normal)
+    }
+}
+
 pub enum ClientRequest {
     SwitchDesktop(usize),
     SendToDesktop(usize),
@@ -101,6 +118,8 @@ impl X11 {
                 atoms.net_wm_state_fullscreen,
                 atoms.net_wm_name,
                 atoms.net_wm_window_type,
+                atoms.net_wm_window_type_dialog,
+                atoms.net_wm_window_type_normal,
                 atoms.net_wm_window_type_dock,
             ],
         )?;
@@ -175,9 +194,16 @@ impl X11 {
         Ok(())
     }
 
-    pub fn is_dock(&self, window: Window) -> Result<bool> {
+    pub fn window_type(&self, window: Window) -> Result<WindowType> {
         let types = self.read_property32(window, self.atoms.net_wm_window_type, AtomEnum::ATOM, 32)?;
-        Ok(types.contains(&self.atoms.net_wm_window_type_dock))
+        Ok(WindowType::from_atoms(
+            &types,
+            &[
+                (self.atoms.net_wm_window_type_dialog, WindowType::Dialog),
+                (self.atoms.net_wm_window_type_normal, WindowType::Normal),
+                (self.atoms.net_wm_window_type_dock, WindowType::Dock),
+            ],
+        ))
     }
 
     pub fn read_strut(&self, window: Window, bounds: Rect) -> Result<Strut> {
@@ -283,6 +309,16 @@ fn strut_from_values(values: &[u32], bounds: Rect) -> Strut {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_recognized_window_type_wins() {
+        use WindowType::*;
+        let supported = [(1, Normal), (2, Dialog), (3, Dock)];
+        assert_eq!(WindowType::from_atoms(&[99, 2, 1], &supported), Dialog);
+        assert_eq!(WindowType::from_atoms(&[1, 2], &supported), Normal);
+        assert_eq!(WindowType::from_atoms(&[3, 1], &supported), Dock);
+        assert_eq!(WindowType::from_atoms(&[], &supported), Normal);
+    }
 
     #[test]
     fn overlapping_docks_reserve_the_larger_strut_per_edge() {

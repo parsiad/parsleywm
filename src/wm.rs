@@ -17,7 +17,7 @@ use x11rb::protocol::{ErrorKind, Event};
 use crate::commands::Command;
 use crate::config::{Config, Trigger};
 use crate::editor::{Edit, Editor};
-use crate::ewmh::{ClientRequest, Strut};
+use crate::ewmh::{ClientRequest, Strut, WindowType};
 use crate::geometry::Rect;
 use crate::layout::{LayoutGeometry, WindowId};
 use crate::overlay::Overlay;
@@ -310,7 +310,8 @@ impl WindowManager {
         if !map && !mapped && !self.x11.is_iconic(window)? {
             return Ok(());
         }
-        if self.x11.is_dock(window)? {
+        let window_type = self.x11.window_type(window)?;
+        if window_type == WindowType::Dock {
             return self.manage_dock(window, map);
         }
         if attributes.override_redirect {
@@ -338,7 +339,7 @@ impl WindowManager {
         let workspace = self.x11.read_desktop(window, self.config.workspaces.len())?.unwrap_or(self.state.current);
         let visible = workspace == self.state.current;
         let fullscreen = self.x11.window_requests_fullscreen(window)?;
-        let tiled = !self.is_floating_class(window)?;
+        let tiled = window_type != WindowType::Dialog && !self.is_floating_class(window)?;
         let preferred = if visible {
             let pointer = self.x11.connection.query_pointer(self.x11.root)?.reply()?;
             self.editor.pointer = (i32::from(pointer.root_x), i32::from(pointer.root_y));
@@ -453,7 +454,7 @@ impl WindowManager {
             return Ok(());
         }
         let attributes = self.x11.connection.get_window_attributes(window)?.reply()?;
-        if attributes.override_redirect && self.x11.is_dock(window)? {
+        if attributes.override_redirect && self.x11.window_type(window)? == WindowType::Dock {
             self.manage_dock(window, false)?;
         }
         Ok(())
