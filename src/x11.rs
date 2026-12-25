@@ -2,6 +2,7 @@ use crate::geometry::Rect;
 use anyhow::{Context, Result, bail};
 use x11rb::CURRENT_TIME;
 use x11rb::connection::Connection;
+use x11rb::protocol::xinput::{self, ConnectionExt as _, Device, XIEventMask};
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConfigureWindowAux, ConnectionExt, Cursor,
     EventMask, GrabMode, GrabStatus, ModMask, Screen, Window,
@@ -102,6 +103,17 @@ impl X11 {
             .check()?;
         connection.close_font(cursor_font)?.check()?;
         Ok(X11 { connection, screen_number, root, atoms, pointer_cursor })
+    }
+
+    // Observe input even over client-owned child windows, without grabbing or replaying clicks.
+    pub fn observe_pointer(&self) -> Result<()> {
+        self.connection.xinput_xi_query_version(2, 1)?.reply()?;
+        let events = xinput::EventMask {
+            deviceid: Device::ALL_MASTER.into(),
+            mask: vec![XIEventMask::RAW_MOTION | XIEventMask::RAW_BUTTON_PRESS],
+        };
+        self.connection.xinput_xi_select_events(self.root, &[events])?.check()?;
+        Ok(())
     }
 
     pub fn claim_root(&self, background_color: u32) -> Result<()> {

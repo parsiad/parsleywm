@@ -12,7 +12,7 @@ log = "0.4"
 libc = "0.2"
 serde = { version = "1.0", features = ["derive"] }
 toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
-x11rb = "0.13"
+x11rb = { version = "0.13", features = ["xinput"] }
 xkbcommon = { version = "0.9", default-features = false }
 
 [profile.release]

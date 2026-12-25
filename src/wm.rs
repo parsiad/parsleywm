@@ -65,6 +65,7 @@ pub struct WindowManager {
     state: Workspaces,
     client_list: Vec<Window>,
     pending_unmaps: PendingUnmaps,
+    raw_pointer: bool,
     focus_after: u64,
     docks: HashMap<Window, Strut>,
     key_bindings: Vec<(u8, ModMask, Command)>,
@@ -84,6 +85,13 @@ impl WindowManager {
         let screen_bounds = Rect::new(0, 0, u32::from(screen.width_in_pixels), u32::from(screen.height_in_pixels));
         let current = x11.read_desktop(x11.root, config.workspaces.len())?.unwrap_or(0);
         let state = Workspaces::new(config.workspaces.len(), current);
+        let raw_pointer = match x11.observe_pointer() {
+            Ok(()) => true,
+            Err(error) => {
+                warn!("XInput2 unavailable, using focus on pointer entry: {error}");
+                false
+            }
+        };
         let mut manager = WindowManager {
             x11,
             geometry: state.active().layout.geometry(screen_bounds),
@@ -91,6 +99,7 @@ impl WindowManager {
             config,
             client_list: Vec::new(),
             pending_unmaps: PendingUnmaps::default(),
+            raw_pointer,
             focus_after: 0,
             docks: HashMap::new(),
             key_bindings: Vec::new(),
@@ -118,7 +127,7 @@ impl WindowManager {
                 Some(event) => event,
                 None => self.x11.connection.wait_for_event_with_sequence().context("X11 connection closed")?,
             };
-            if matches!(event_with_sequence.0, Event::MotionNotify(_)) {
+            if matches!(event_with_sequence.0, Event::MotionNotify(_) | Event::XinputRawMotion(_)) {
                 let resizing = self.editor.resizing_window();
                 drew_resize_preview = resizing;
                 if resizing
@@ -129,6 +138,9 @@ impl WindowManager {
                 }
                 loop {
                     match self.x11.connection.poll_for_event_with_sequence()? {
+                        // Raw motion has no coordinates. Query once per burst outside the editor,
+                        // and keep the last grabbed MotionNotify for a layout gesture.
+                        Some((Event::XinputRawMotion(_), _)) => {}
                         Some(next @ (Event::MotionNotify(_), _)) => event_with_sequence = next,
                         // Client ConfigureNotify events are otherwise ignored and
                         // should not prevent adjacent pointer motion from coalescing.
@@ -181,6 +193,15 @@ impl WindowManager {
             Event::PropertyNotify(event) => {
                 self.handle_dock_property(event.window, event.atom)?;
                 self.handle_client_property(event.window, event.atom)?;
+            }
+            Event::XinputRawMotion(_) | Event::XinputRawButtonPress(_)
+                if !self.editor.active() && !self.editor.dragging() =>
+            {
+                let pointer = self.x11.connection.query_pointer(self.x11.root)?.reply()?;
+                let window = WindowId(pointer.child);
+                if self.state.active().focused_window != Some(window) {
+                    self.focus_window(window)?;
+                }
             }
             Event::EnterNotify(event) if sequence >= self.focus_after => {
                 debug!("pointer entered 0x{:x}: mode={:?}, detail={:?}", event.event, event.mode, event.detail);
@@ -327,11 +348,13 @@ impl WindowManager {
             u32::from(geometry.width),
             u32::from(geometry.height),
         );
+        let mut mask = EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE;
+        if !self.raw_pointer {
+            mask |= EventMask::ENTER_WINDOW;
+        }
         self.x11.connection.change_window_attributes(
             window,
-            &ChangeWindowAttributesAux::new()
-                .event_mask(EventMask::STRUCTURE_NOTIFY | EventMask::ENTER_WINDOW | EventMask::PROPERTY_CHANGE)
-                .border_pixel(self.config.colors.border),
+            &ChangeWindowAttributesAux::new().event_mask(mask).border_pixel(self.config.colors.border),
         )?;
         self.x11
             .connection
@@ -406,7 +429,9 @@ impl WindowManager {
         self.editor.cancel();
         self.refresh_layout(self.geometry.bounds)?;
         // Remapping the windows under a stationary pointer must not steal the restored focus.
-        self.focus_after = self.x11.connection.no_operation()?.sequence_number();
+        if !self.raw_pointer {
+            self.focus_after = self.x11.connection.no_operation()?.sequence_number();
+        }
         if self.editor.active() {
             self.editor.focus_baseline = self.window_at(self.editor.pointer.0, self.editor.pointer.1)?;
         }
