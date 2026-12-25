@@ -1,4 +1,7 @@
-# parsleywm
+<h1>
+  <img src="res/logo.svg" width="40" alt="">
+  parsleywm
+</h1>
 
 A slot-based tiling window manager.
 
