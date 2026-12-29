@@ -58,9 +58,25 @@ impl Divider {
 /// Contains both the tree structure and an assignment of windows to leaves of the tree.
 pub struct Layout {
     tree: Node,
-    assignments: HashMap<SlotId, WindowId>,
+    assignments: HashMap<SlotId, Tabs>,
     focused: SlotId,
     next_slot: u64,
+}
+
+/// Only occupied slots have a group. Its active index always names a member.
+struct Tabs {
+    windows: Vec<WindowId>,
+    active: usize,
+}
+
+impl Tabs {
+    fn single(window: WindowId) -> Self {
+        Self { windows: vec![window], active: 0 }
+    }
+
+    fn current(&self) -> WindowId {
+        self.windows[self.active]
+    }
 }
 
 /// Error describing a failed attempt to modify the layout.
@@ -317,7 +333,7 @@ impl Layout {
         let slot = preferred
             .filter(|slot| self.tree.contains(*slot) && !self.assignments.contains_key(slot))
             .or_else(|| self.tree.slots().into_iter().find(|slot| !self.assignments.contains_key(slot)))?;
-        self.assignments.insert(slot, window);
+        self.assignments.insert(slot, Tabs::single(window));
         self.focused = slot;
         Some(slot)
     }
@@ -325,12 +341,12 @@ impl Layout {
     /// Retrieves the window assigned to a particular slot, if any.
     #[must_use]
     pub fn assignment(&self, slot: SlotId) -> Option<WindowId> {
-        self.assignments.get(&slot).copied()
+        self.assignments.get(&slot).map(Tabs::current)
     }
 
     /// Returns an iterator over copied slot and window pairs.
     pub fn assignments(&self) -> impl Iterator<Item = (SlotId, WindowId)> + '_ {
-        self.assignments.iter().map(|(slot, window)| (*slot, *window))
+        self.assignments.iter().map(|(slot, tabs)| (*slot, tabs.current()))
     }
 
     #[must_use]
@@ -399,32 +415,76 @@ impl Layout {
             return Err(LayoutError::SlotNotFound(destination));
         }
         self.focused = destination;
-        let source = self.slot_for_window(window);
-        if source == Some(destination) {
+        let source = self.tab_position(window);
+        if source.is_some_and(|(slot, _)| slot == destination) {
             return Ok(None);
         }
-        let occupant = self.assignments.insert(destination, window);
-        match source {
-            Some(source) => {
-                self.assignments.remove(&source);
-                if let Some(occupant) = occupant {
-                    self.assignments.insert(source, occupant);
-                }
-                Ok(None)
-            }
-            None => Ok(occupant),
+        let Some(target) = self.assignments.get_mut(&destination) else {
+            self.remove_window(window);
+            self.assignments.insert(destination, Tabs::single(window));
+            return Ok(None);
+        };
+        let occupant = std::mem::replace(&mut target.windows[target.active], window);
+        if let Some((source, index)) = source {
+            let origin = self.assignments.get_mut(&source).unwrap();
+            origin.windows[index] = occupant;
+            Ok(None)
+        } else {
+            Ok(Some(occupant))
         }
     }
 
-    /// Remove a given slot and return the previously occupying window, if any.
-    pub fn remove_slot(&mut self, slot: SlotId) -> Result<Option<WindowId>, LayoutError> {
+    pub fn inactive_tabs(&self) -> impl Iterator<Item = WindowId> + '_ {
+        self.assignments.values().flat_map(|tabs| tabs.windows.iter().copied().filter(|&id| id != tabs.current()))
+    }
+
+    pub fn tabs(&self, slot: SlotId) -> &[WindowId] {
+        self.assignments.get(&slot).map_or(&[], |tabs| &tabs.windows)
+    }
+
+    pub fn cycle_tab(&self, slot: SlotId, forward: bool) -> Option<WindowId> {
+        let tabs = self.assignments.get(&slot)?;
+        let count = tabs.windows.len();
+        let step = if forward { 1 } else { count - 1 };
+        (count > 1).then(|| tabs.windows[(tabs.active + step) % count])
+    }
+
+    /// Insert at a tab position, or append on a drop into the body of another slot.
+    pub fn move_tab(&mut self, window: WindowId, slot: SlotId, index: Option<usize>) -> Result<(), LayoutError> {
+        self.focus_slot(slot)?;
+        if let Some((source, position)) = self.tab_position(window)
+            && source == slot
+            && index.is_none_or(|target| target == position)
+        {
+            self.activate(window);
+            return Ok(());
+        }
+        self.remove_window(window);
+        if let Some(tabs) = self.assignments.get_mut(&slot) {
+            tabs.active = index.unwrap_or(tabs.windows.len()).min(tabs.windows.len());
+            tabs.windows.insert(tabs.active, window);
+        } else {
+            self.assignments.insert(slot, Tabs::single(window));
+        }
+        Ok(())
+    }
+
+    pub fn activate(&mut self, window: WindowId) {
+        if let Some((slot, index)) = self.tab_position(window) {
+            self.assignments.get_mut(&slot).unwrap().active = index;
+            self.focused = slot;
+        }
+    }
+
+    /// Remove a slot, returning all its occupants in tab order.
+    pub fn remove_slot(&mut self, slot: SlotId) -> Result<Vec<WindowId>, LayoutError> {
         if matches!(self.tree, Node::Leaf { .. }) {
             return Err(LayoutError::CannotRemoveLastSlot);
         }
         if !self.tree.remove_slot(slot) {
             return Err(LayoutError::SlotNotFound(slot));
         }
-        let evicted = self.assignments.remove(&slot);
+        let evicted = self.assignments.remove(&slot).map_or_else(Vec::new, |tabs| tabs.windows);
         if self.focused == slot {
             self.focused = self.tree.slots()[0];
         }
@@ -433,7 +493,15 @@ impl Layout {
 
     /// Removes the specified window from its corresponding slot, returning false if it is not associated to any slot.
     pub fn remove_window(&mut self, window: WindowId) -> bool {
-        self.slot_for_window(window).is_some_and(|slot| self.assignments.remove(&slot).is_some())
+        let Some((slot, index)) = self.tab_position(window) else { return false };
+        let tabs = self.assignments.get_mut(&slot).unwrap();
+        tabs.windows.remove(index);
+        if tabs.windows.is_empty() {
+            self.assignments.remove(&slot);
+        } else if index < tabs.active || tabs.active == tabs.windows.len() {
+            tabs.active -= 1;
+        }
+        true
     }
 
     /// Modify an offset based on the result of moving a divider.
@@ -455,7 +523,13 @@ impl Layout {
     /// Find, if it exists, the slot that contains the given window.
     #[must_use]
     pub fn slot_for_window(&self, window: WindowId) -> Option<SlotId> {
-        self.assignments.iter().find_map(|(slot, assigned)| if *assigned == window { Some(*slot) } else { None })
+        self.tab_position(window).map(|(slot, _)| slot)
+    }
+
+    fn tab_position(&self, window: WindowId) -> Option<(SlotId, usize)> {
+        self.assignments
+            .iter()
+            .find_map(|(&slot, tabs)| tabs.windows.iter().position(|&id| id == window).map(|index| (slot, index)))
     }
 
     /// Split the focused slot.
@@ -972,7 +1046,64 @@ mod tests {
         layout.resize_divider(&dividers[0], 300).unwrap();
         let Node::Split { offsets, .. } = layout.tree() else { panic!("expected split") };
         assert_eq!(offsets[0], 0.3);
-        assert_eq!(layout.remove_slot(SlotId(2)).unwrap(), Some(WindowId(20)));
+        assert_eq!(layout.remove_slot(SlotId(2)).unwrap(), vec![WindowId(20)]);
         assert_eq!(layout.tree().slots(), vec![SlotId(1), SlotId(3)]);
+    }
+
+    #[test]
+    fn reorder_cycle_and_remove_tabs_without_changing_slots() {
+        let mut layout = Layout::new();
+        let slot = layout.focused_slot();
+        let [a, b, c] = [1, 2, 3].map(WindowId);
+        for id in [a, b, c] {
+            layout.move_tab(id, slot, None).unwrap();
+        }
+        assert_eq!(layout.cycle_tab(slot, true), Some(a));
+        layout.activate(a);
+        assert_eq!(layout.cycle_tab(slot, false), Some(c));
+        layout.move_tab(a, slot, Some(2)).unwrap();
+        assert_eq!(layout.tabs(slot), &[b, c, a]);
+        layout.remove_window(c);
+        assert_eq!(layout.focused_window(), Some(a));
+        layout.remove_window(a);
+        assert_eq!(layout.focused_window(), Some(b));
+        assert_eq!(layout.cycle_tab(slot, true), None);
+        layout.remove_window(b);
+        assert!(layout.tabs(slot).is_empty());
+        assert_eq!(layout.focused_slot(), slot);
+    }
+
+    #[test]
+    fn swap_preserves_inactive_tabs_and_group_positions() {
+        let mut layout = Layout::new();
+        let left = layout.focused_slot();
+        let right = layout.split_focused(Arrangement::Columns).unwrap();
+        let [a, b, c, d, e] = [1, 2, 3, 4, 5].map(WindowId);
+        for id in [a, b, c] {
+            layout.move_tab(id, left, None).unwrap();
+        }
+        for id in [d, e] {
+            layout.move_tab(id, right, None).unwrap();
+        }
+        layout.activate(d);
+        layout.activate(b);
+        layout.place_window(b, right).unwrap();
+        assert_eq!(layout.tabs(left), &[a, d, c]);
+        assert_eq!(layout.tabs(right), &[b, e]);
+        assert_eq!(layout.assignment(left), Some(d));
+        assert_eq!(layout.focused_window(), Some(b));
+        layout.move_tab(b, left, None).unwrap();
+        assert_eq!(layout.assignment(right), Some(e));
+        assert_eq!(layout.remove_slot(left).unwrap(), [a, d, c, b]);
+    }
+
+    #[test]
+    fn invalid_tab_drop_leaves_source_unchanged() {
+        let mut layout = Layout::new();
+        let slot = layout.focused_slot();
+        layout.move_tab(WindowId(1), slot, None).unwrap();
+        assert!(layout.move_tab(WindowId(1), SlotId(42), None).is_err());
+        assert_eq!(layout.tabs(slot), &[WindowId(1)]);
+        assert_eq!(layout.focused_window(), Some(WindowId(1)));
     }
 }

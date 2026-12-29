@@ -5,6 +5,7 @@ mod ewmh;
 mod geometry;
 mod layout;
 mod overlay;
+mod tabs;
 mod wm;
 mod workspace;
 mod x11;

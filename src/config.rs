@@ -37,6 +37,7 @@ pub struct Drags {
     pub move_floating: Gesture,
     pub resize_floating: Gesture,
     pub assign_tiled: Gesture,
+    pub tab: Gesture,
     pub resize_divider: Gesture,
 }
 
@@ -49,11 +50,15 @@ pub struct Colors {
     pub hovered_leaf: u32,
     pub drop_target: u32,
     pub divider: u32,
+    pub tab_text: u32,
+    pub tab_drop: u32,
 }
 
 pub struct Config {
     pub workspaces: Vec<String>,
     pub gap: u32,
+    pub tab_font: String,
+    pub float_overflow: bool,
     pub border_width: u32,
     pub minimum_window_size: u32,
     pub floating_classes: HashSet<String>,
@@ -69,6 +74,9 @@ pub struct Config {
 struct RawConfig {
     workspaces: Option<Vec<String>>,
     gap: u32,
+    tab_font: Option<String>,
+    #[serde(default)]
+    float_overflow: bool,
     border_width: u32,
     minimum_window_size: u32,
     editor_modifier: String,
@@ -90,6 +98,8 @@ struct RawColors {
     hovered_leaf: String,
     drop_target: String,
     divider: String,
+    tab_text: Option<String>,
+    tab_drop: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -98,6 +108,7 @@ struct RawDrags {
     move_floating: String,
     resize_floating: String,
     assign_tiled: String,
+    tab: Option<String>,
     resize_divider: String,
 }
 
@@ -152,7 +163,13 @@ impl Config {
         if ![ModMask::M1, ModMask::M3, ModMask::M4, ModMask::M5].contains(&editor_modifier) {
             bail!("editor_modifier must be Mod1, Mod3, Mod4, or Mod5");
         }
+        let tab_font = raw.tab_font.unwrap_or_else(|| "Sans 10".into());
+        if tab_font.trim().is_empty() || tab_font.contains('\0') {
+            bail!("invalid tab_font");
+        }
         let colors = Colors {
+            tab_text: parse_color("tab_text", raw.colors.tab_text.as_deref().unwrap_or("#f8f8f2"))?,
+            tab_drop: parse_color("tab_drop", raw.colors.tab_drop.as_deref().unwrap_or("#ff79c6"))?,
             background: parse_color("background", &raw.colors.background)?,
             border: parse_color("border", &raw.colors.border)?,
             focused_border: parse_color("focused_border", &raw.colors.focused_border)?,
@@ -163,6 +180,7 @@ impl Config {
             divider: parse_color("divider", &raw.colors.divider)?,
         };
         let drags = Drags {
+            tab: parse_gesture("tab", raw.drag.tab.as_deref().unwrap_or("Control+Button1"))?,
             move_floating: parse_gesture("move_floating", &raw.drag.move_floating)?,
             resize_floating: parse_gesture("resize_floating", &raw.drag.resize_floating)?,
             assign_tiled: parse_gesture("assign_tiled", &raw.drag.assign_tiled)?,
@@ -172,11 +190,15 @@ impl Config {
             ("move_floating", drags.move_floating),
             ("resize_floating", drags.resize_floating),
             ("assign_tiled", drags.assign_tiled),
+            ("tab", drags.tab),
             ("resize_divider", drags.resize_divider),
         ] {
             if gesture.modifiers.contains(editor_modifier) {
                 bail!("drag.{name} must not repeat editor_modifier");
             }
+        }
+        if [drags.assign_tiled, drags.resize_divider, drags.move_floating, drags.resize_floating].contains(&drags.tab) {
+            bail!("drag.tab conflicts with another gesture");
         }
         if drags.move_floating == drags.resize_floating {
             bail!("drag.move_floating and drag.resize_floating conflict");
@@ -197,7 +219,7 @@ impl Config {
                 if !modifiers.contains(editor_modifier) {
                     bail!("mouse binding {combination:?} must include editor_modifier");
                 }
-                if [drags.move_floating, drags.resize_floating, drags.assign_tiled, drags.resize_divider]
+                if [drags.move_floating, drags.resize_floating, drags.assign_tiled, drags.resize_divider, drags.tab]
                     .iter()
                     .any(|gesture| gesture.button == button && editor_modifier | gesture.modifiers == modifiers)
                 {
@@ -214,6 +236,8 @@ impl Config {
         Ok(Config {
             workspaces,
             gap: raw.gap,
+            tab_font,
+            float_overflow: raw.float_overflow,
             border_width: raw.border_width,
             minimum_window_size: raw.minimum_window_size,
             floating_classes: raw.floating_classes.into_iter().collect(),
@@ -255,6 +279,8 @@ fn parse_action(action: RawAction, workspace_count: usize) -> Result<Command> {
             "focus-down" => Ok(Command::Focus(Direction::Down)),
             "focus-up" => Ok(Command::Focus(Direction::Up)),
             "focus-right" => Ok(Command::Focus(Direction::Right)),
+            "next-tab" => Ok(Command::CycleTab { forward: true }),
+            "previous-tab" => Ok(Command::CycleTab { forward: false }),
             "toggle-floating" => Ok(Command::ToggleFloating),
             "toggle-fullscreen" => Ok(Command::ToggleFullscreen),
             "kill" => Ok(Command::Kill),
@@ -435,5 +461,20 @@ mod tests {
 
         let source = DEFAULT_CONFIG.replace("{ exec = [\"xterm\"] }", "{ exec = [\"xterm\"], whatever = true }");
         assert!(Config::parse(&source).is_err());
+    }
+
+    #[test]
+    fn tab_gesture_defaults_and_conflicts() {
+        let old = DEFAULT_CONFIG
+            .lines()
+            .filter(|s| !s.starts_with("tab") && !s.starts_with("float_overflow") && !s.contains("Page_"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let config = Config::parse(&old).unwrap();
+        assert_eq!(config.drags.tab, Gesture { button: 1, modifiers: ModMask::CONTROL });
+        assert!(!config.float_overflow);
+        for conflict in ["Button1", "Shift+Button1", "Mod4+Button1"] {
+            assert!(Config::parse(&DEFAULT_CONFIG.replace("Control+Button1", conflict)).is_err());
+        }
     }
 }

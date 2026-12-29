@@ -2,10 +2,14 @@ border_width = 2
 editor_modifier = "Mod4"
 floating_classes = []
 gap = 6
+float_overflow = false
+tab_font = "Sans 10"
 minimum_window_size = 32
 workspaces = ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
 
 [colors]
+tab_text = "#f8f8f2"
+tab_drop = "#ff79c6"
 background = "#282a36"
 border = "#44475a"
 divider = "#ffb86c"
@@ -16,6 +20,7 @@ hovered_leaf = "#f1fa8c"
 occupied_leaf = "#50fa7b"
 
 [drag]
+tab = "Control+Button1"
 assign_tiled = "Button1"
 move_floating = "Button1"
 resize_divider = "Button1"
@@ -47,6 +52,8 @@ once = []
 "Mod4+Shift+8" = { send_to_workspace = 8 }
 "Mod4+Shift+9" = { send_to_workspace = 9 }
 
+"Mod4+Page_Up" = "previous-tab"
+"Mod4+Page_Down" = "next-tab"
 "Mod4+Left" = "focus-left"
 "Mod4+Down" = "focus-down"
 "Mod4+Up" = "focus-up"

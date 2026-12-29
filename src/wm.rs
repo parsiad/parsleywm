@@ -19,8 +19,9 @@ use crate::config::{Config, Trigger};
 use crate::editor::{Edit, Editor};
 use crate::ewmh::{ClientRequest, Strut, WindowType};
 use crate::geometry::Rect;
-use crate::layout::{LayoutGeometry, WindowId};
+use crate::layout::{LayoutGeometry, SlotId, WindowId};
 use crate::overlay::Overlay;
+use crate::tabs::TabBars;
 use crate::workspace::{Client, SlotChange, Workspaces};
 use crate::x11::{X11, changed_geometry};
 
@@ -73,6 +74,8 @@ pub struct WindowManager {
     modifier_keycodes: HashSet<u8>,
     editor: Editor,
     overlay: Overlay,
+    tabs: TabBars,
+    tab_drag: Option<WindowId>,
     screen_bounds: Rect,
     geometry: LayoutGeometry,
 }
@@ -84,7 +87,7 @@ impl WindowManager {
         let screen = x11.screen();
         let screen_bounds = Rect::new(0, 0, u32::from(screen.width_in_pixels), u32::from(screen.height_in_pixels));
         let current = x11.read_desktop(x11.root, config.workspaces.len())?.unwrap_or(0);
-        let state = Workspaces::new(config.workspaces.len(), current);
+        let state = Workspaces::new(config.workspaces.len(), current, config.float_overflow);
         let raw_pointer = match x11.observe_pointer() {
             Ok(()) => true,
             Err(error) => {
@@ -96,6 +99,8 @@ impl WindowManager {
             x11,
             geometry: state.active().layout.geometry(screen_bounds),
             state,
+            tabs: TabBars::new(&config.tab_font)?,
+            tab_drag: None,
             config,
             client_list: Vec::new(),
             pending_unmaps: PendingUnmaps::default(),
@@ -195,7 +200,7 @@ impl WindowManager {
                 self.handle_client_property(event.window, event.atom)?;
             }
             Event::XinputRawMotion(_) | Event::XinputRawButtonPress(_)
-                if !self.editor.active() && !self.editor.dragging() =>
+                if self.tab_drag.is_none() && !self.editor.active() && !self.editor.dragging() =>
             {
                 let pointer = self.x11.connection.query_pointer(self.x11.root)?.reply()?;
                 let window = WindowId(pointer.child);
@@ -231,6 +236,24 @@ impl WindowManager {
                     self.x11.ungrab_pointer()?;
                     self.sync_pointer_focus()?;
                     self.editor.focus_baseline = None;
+                }
+            }
+            Event::ButtonPress(_) if self.tab_drag.is_some() => {}
+            Event::ButtonPress(event) if self.tabs.contains(event.event) => {
+                self.press_tab(event.detail, event.root_x.into(), event.root_y.into())?;
+            }
+            Event::ButtonRelease(event) if event.detail == 1 && self.tab_drag.is_some() => {
+                let window = self.tab_drag.take().unwrap();
+                let (x, y) = (event.root_x.into(), event.root_y.into());
+                if let Some(slot) = self.geometry.slot_at(x, y) {
+                    let layout = &self.state.active().layout;
+                    let index = self.tabs.hit(layout, x, y).map(|(_, index)| index);
+                    // A click already selected the tab on press.
+                    if layout.slot_for_window(window) != Some(slot)
+                        || index.is_some_and(|i| layout.tabs(slot).get(i) != Some(&window))
+                    {
+                        self.move_tab(window, slot, index)?;
+                    }
                 }
             }
             Event::ButtonPress(event) => {
@@ -314,8 +337,8 @@ impl WindowManager {
     fn manage(&mut self, window: Window, map: bool) -> Result<()> {
         let id = WindowId(window);
         if let Some(client) = self.state.clients.get(&id) {
-            if map && client.workspace == self.state.current {
-                self.x11.connection.map_window(window)?;
+            if map && client.workspace == self.state.current && !client.mapped {
+                self.activate_tab(id)?;
             }
             return Ok(());
         }
@@ -370,11 +393,11 @@ impl WindowManager {
         } else {
             None
         };
-        self.state.manage(id, Client { workspace, floating_rect: rect, fullscreen }, tiled, preferred);
+        self.state.manage(id, Client { workspace, floating_rect: rect, fullscreen, mapped }, tiled, preferred);
         self.x11.set_window_desktop(window, Some(workspace))?;
         self.client_list.push(window);
         self.x11.publish_client_list(&self.client_list)?;
-        self.sync_visibility(id, mapped)?;
+        self.sync_visibility(id, visible)?;
         info!("managing window 0x{window:x} on workspace {}", workspace + 1);
         if visible {
             self.retile()?;
@@ -382,9 +405,10 @@ impl WindowManager {
         Ok(())
     }
 
-    fn sync_visibility(&mut self, id: WindowId, mapped: bool) -> Result<()> {
+    fn sync_visibility(&mut self, id: WindowId, visible: bool) -> Result<()> {
+        let client = self.state.clients.get_mut(&id).unwrap();
+        let mapped = std::mem::replace(&mut client.mapped, visible);
         let window = id.0;
-        let visible = self.state.clients[&id].workspace == self.state.current;
         self.x11.set_wm_state(window, visible)?;
         if visible && !mapped {
             self.x11.connection.map_window(window)?;
@@ -396,14 +420,8 @@ impl WindowManager {
     }
 
     fn switch_workspace(&mut self, target: usize) -> Result<()> {
-        let Some(previous) = self.state.switch(target) else {
+        if self.state.switch(target).is_none() {
             return Ok(());
-        };
-        for workspace in [previous, target] {
-            let windows: Vec<_> = self.state.windows_on(workspace).collect();
-            for window in windows {
-                self.sync_visibility(window, workspace == previous)?;
-            }
         }
         self.x11.set_current_desktop(target)?;
         self.finish_workspace_change()
@@ -415,7 +433,7 @@ impl WindowManager {
         };
         let affects_current = transfer.source == self.state.current || target == self.state.current;
         self.x11.set_window_desktop(window.0, Some(target))?;
-        self.sync_visibility(window, transfer.source == self.state.current)?;
+
         if transfer.restore_floating {
             self.configure_floating(window, None)?;
         }
@@ -426,14 +444,12 @@ impl WindowManager {
     }
 
     fn finish_workspace_change(&mut self) -> Result<()> {
+        self.tab_drag = None;
         self.editor.cancel();
         self.refresh_layout(self.geometry.bounds)?;
         // Remapping the windows under a stationary pointer must not steal the restored focus.
         if !self.raw_pointer {
             self.focus_after = self.x11.connection.no_operation()?.sequence_number();
-        }
-        if self.editor.active() {
-            self.editor.focus_baseline = self.window_at(self.editor.pointer.0, self.editor.pointer.1)?;
         }
         Ok(())
     }
@@ -450,6 +466,10 @@ impl WindowManager {
     fn unmanage(&mut self, window: Window, withdrawn: bool) -> Result<()> {
         let dock = self.docks.remove(&window).is_some();
         let id = WindowId(window);
+        self.tabs.forget_title(id);
+        if self.tab_drag == Some(id) {
+            self.tab_drag = None;
+        }
         let client = self.state.unmanage(id);
         if !dock && client.is_none() {
             return Ok(());
@@ -474,6 +494,7 @@ impl WindowManager {
     fn observe_mapped_window(&mut self, window: Window) -> Result<()> {
         if self.docks.contains_key(&window)
             || self.state.clients.contains_key(&WindowId(window))
+            || self.tabs.contains(window)
             || self.overlay.contains(window)
         {
             return Ok(());
@@ -568,6 +589,14 @@ impl WindowManager {
 
     fn handle_client_property(&mut self, window: Window, atom: u32) -> Result<()> {
         let window = WindowId(window);
+        if atom == self.x11.atoms.net_wm_name || atom == u32::from(AtomEnum::WM_NAME) {
+            self.tabs.forget_title(window);
+            let layout = &self.state.active().layout;
+            if let Some(slot) = layout.slot_for_window(window) {
+                self.tabs.paint(&self.x11, &self.config, layout, slot)?;
+            }
+            return Ok(());
+        }
         if atom != self.x11.atoms.net_wm_state || !self.state.clients.contains_key(&window) {
             return Ok(());
         }
@@ -596,12 +625,10 @@ impl WindowManager {
             info!("window 0x{:x} left fullscreen", window.0);
             if layout.slot_for_window(window).is_none() {
                 self.configure_floating(window, None)?;
-            } else if workspace == self.state.current {
-                return self.retile();
             }
         }
         if workspace == self.state.current {
-            self.refresh_and_raise_overlay()?;
+            self.retile()?;
         }
         Ok(())
     }
@@ -632,12 +659,18 @@ impl WindowManager {
                 self.state.active_mut().focus_direction(direction, &self.geometry);
                 self.update_focus()?;
             }
+            Command::CycleTab { forward } => {
+                let layout = &self.state.active().layout;
+                if let Some(slot) = focused.and_then(|window| layout.slot_for_window(window)) {
+                    self.cycle_tab(slot, forward)?;
+                }
+            }
             Command::ToggleFloating => {
                 if let Some(window) = focused {
                     self.editor.cancel_window(window);
                     if self.state.active_mut().layout.remove_window(window) {
                         self.configure_floating(window, None)?;
-                    } else if self.state.active_mut().layout.assign_to_empty(window, None).is_none() {
+                    } else if self.state.active_mut().tile(window, None).is_none() {
                         warn!("cannot tile window 0x{:x}: no empty leaves", window.0);
                     }
                     self.retile()?;
@@ -650,10 +683,8 @@ impl WindowManager {
                 }
             }
             Command::Kill => {
-                if let Some(WindowId(window)) = focused
-                    && let Err(error) = self.x11.kill(window)
-                {
-                    warn!("could not kill window 0x{window:x}: {error}");
+                if let Some(window) = focused {
+                    self.close_window(window);
                 }
             }
             Command::EditSlot(edit) => {
@@ -662,7 +693,7 @@ impl WindowManager {
                     && let SlotChange::Applied { evicted } = self.state.active_mut().edit_slot(slot, edit)?
                 {
                     self.editor.cancel();
-                    if let Some(window) = evicted {
+                    for window in evicted {
                         self.configure_floating(window, None)?;
                     }
                     self.refresh_layout(self.geometry.bounds)?;
@@ -690,6 +721,48 @@ impl WindowManager {
         }
     }
 
+    fn close_window(&self, window: WindowId) {
+        if let Err(error) = self.x11.kill(window.0) {
+            warn!("could not close window 0x{:x}: {error}", window.0);
+        }
+    }
+
+    fn press_tab(&mut self, button: u8, x: i32, y: i32) -> Result<()> {
+        let layout = &self.state.active().layout;
+        let Some((slot, index)) = self.tabs.hit(layout, x, y) else { return Ok(()) };
+        let window = layout.tabs(slot)[index];
+        match button {
+            1 => {
+                // X keeps delivering releases to the bar until the button is up.
+                self.tab_drag = Some(window);
+                self.activate_tab(window)?;
+            }
+            2 => self.close_window(window),
+            4..=7 => self.cycle_tab(slot, matches!(button, 5 | 7))?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn cycle_tab(&mut self, slot: SlotId, forward: bool) -> Result<()> {
+        if let Some(window) = self.state.active().layout.cycle_tab(slot, forward) {
+            self.activate_tab(window)?;
+        }
+        Ok(())
+    }
+
+    fn activate_tab(&mut self, window: WindowId) -> Result<()> {
+        self.state.active_mut().focus_window(window);
+        self.retile()
+    }
+
+    fn move_tab(&mut self, window: WindowId, slot: SlotId, index: Option<usize>) -> Result<()> {
+        let workspace = self.state.active_mut();
+        workspace.layout.move_tab(window, slot, index)?;
+        workspace.focused_window = Some(window);
+        self.retile()
+    }
+
     fn handle_button_press(&mut self, button: u8, state: KeyButMask, x: i32, y: i32) -> Result<LoopAction> {
         self.editor.pointer = (x, y);
         if self.editor.dragging() {
@@ -709,6 +782,7 @@ impl WindowManager {
         self.editor.pointer = (x, y);
         match self.editor.finish(button, &self.geometry) {
             Some(Edit::Floating(window, rect)) => self.configure_floating(window, Some(rect))?,
+            Some(Edit::Tab(window, slot)) => return self.move_tab(window, slot, None),
             Some(Edit::Assign(window, slot)) => {
                 if let Some(evicted) = self.state.active_mut().place_window(window, slot)? {
                     self.configure_floating(evicted, None)?;
@@ -727,10 +801,10 @@ impl WindowManager {
     }
 
     fn focus_window(&mut self, window: WindowId) -> Result<()> {
-        if self.state.clients.get(&window).is_none_or(|client| client.workspace != self.state.current) {
+        if self.state.clients.get(&window).is_none_or(|client| !client.mapped) {
             return Ok(());
         }
-        self.state.active_mut().focus_window(window)?;
+        self.state.active_mut().focus_window(window);
         self.update_focus()
     }
 
@@ -753,12 +827,36 @@ impl WindowManager {
     }
 
     fn retile(&mut self) -> Result<()> {
+        // Reconcile both workspace and tab changes, issuing exactly one unmap per hide.
+        let layout = &self.state.active().layout;
+        let hidden: HashSet<_> = layout.inactive_tabs().collect();
+        let changes: Vec<_> = self
+            .state
+            .clients
+            .iter()
+            .filter_map(|(&id, client)| {
+                let visible = client.workspace == self.state.current && !hidden.contains(&id);
+                (visible != client.mapped).then_some((id, visible))
+            })
+            .collect();
+        for (id, visible) in changes {
+            self.sync_visibility(id, visible)?;
+        }
+        let layout = &self.state.active().layout;
+        self.tabs.prune(&self.x11, layout, |id| self.state.clients[&id].fullscreen)?;
+        // Destroying the pressed bar breaks X's implicit pointer grab.
+        if let Some(id) = self.tab_drag
+            && layout.slot_for_window(id).is_none_or(|slot| !self.tabs.contains_slot(slot))
+        {
+            self.tab_drag = None;
+        }
         let rectangles = &self.geometry.rectangles;
         for (slot, WindowId(window)) in self.state.active().layout.assignments() {
             if self.state.clients[&WindowId(window)].fullscreen {
                 continue;
             }
             let mut area = rectangles[&slot].inset(self.config.gap);
+            self.tabs.arrange(&self.x11, &self.config, layout, slot, &mut area)?;
             let border_span = self.config.border_width.saturating_mul(2);
             area.width = area.width.saturating_sub(border_span);
             area.height = area.height.saturating_sub(border_span);
@@ -771,6 +869,10 @@ impl WindowManager {
             if self.state.clients[&window].fullscreen {
                 self.configure_fullscreen(window)?;
             }
+        }
+        // A keyboard edit can expose a sibling beneath the stationary pointer.
+        if self.editor.active() {
+            self.editor.focus_baseline = self.window_at(self.editor.pointer.0, self.editor.pointer.1)?;
         }
         self.update_focus()?;
         self.refresh_and_raise_overlay()
@@ -803,7 +905,7 @@ impl WindowManager {
         Ok(children.into_iter().rev().find_map(|window| {
             let id = WindowId(window);
             let client = self.state.clients.get(&id)?;
-            if client.workspace != self.state.current {
+            if !client.mapped {
                 return None;
             }
             let rect = if client.fullscreen {

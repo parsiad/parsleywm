@@ -22,12 +22,14 @@ enum Drag {
     Move { window: WindowId, start: (i32, i32), original: Rect },
     Resize { window: WindowId, original: Rect, left: bool, top: bool, minimum: u32 },
     Assign(WindowId),
+    Tab(WindowId),
     Divider(Divider),
 }
 
 pub enum Edit {
     Floating(WindowId, Rect),
     Assign(WindowId, SlotId),
+    Tab(WindowId, SlotId),
     ResizeDivider(Divider, i32),
 }
 
@@ -77,7 +79,9 @@ impl Editor {
                 return;
             }
             let original = client.floating_rect;
-            if state.active().layout.slot_for_window(window).is_some() {
+            if matches(drags.tab) {
+                Drag::Tab(window)
+            } else if state.active().layout.slot_for_window(window).is_some() {
                 if !matches(drags.assign_tiled) {
                     return;
                 }
@@ -108,6 +112,7 @@ impl Editor {
             Drag::Resize { window, original, left, top, minimum } => {
                 Edit::Floating(window, resized_rect(original, x, y, left, top, minimum))
             }
+            Drag::Tab(window) => Edit::Tab(window, geometry.slot_at(x, y)?),
             Drag::Assign(window) => Edit::Assign(window, geometry.slot_at(x, y)?),
             Drag::Divider(ref divider) => {
                 let coordinate = match divider.arrangement {
@@ -135,7 +140,7 @@ impl Editor {
 
     pub fn cancel_window(&mut self, id: WindowId) {
         if matches!(self.drag, Some((_, Drag::Move { window, .. } | Drag::Resize { window, .. }
-            | Drag::Assign(window))) if window == id)
+            | Drag::Assign(window) | Drag::Tab(window))) if window == id)
         {
             self.cancel();
         }

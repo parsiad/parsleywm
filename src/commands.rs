@@ -7,6 +7,7 @@ pub enum Command {
     Workspace(usize),
     SendToWorkspace(usize),
     Focus(Direction),
+    CycleTab { forward: bool },
     ToggleFloating,
     ToggleFullscreen,
     Kill,

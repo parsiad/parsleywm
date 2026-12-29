@@ -121,13 +121,14 @@ fn overlay_bars(colors: &Colors, layout: &Layout, geometry: &LayoutGeometry, edi
     };
     let hovered = geometry.slot_at(editor.pointer.0, editor.pointer.1);
     let drop_target = match preview {
-        Some(Edit::Assign(_, slot)) => Some(slot),
+        Some(Edit::Assign(_, slot)) => Some((slot, colors.drop_target)),
+        Some(Edit::Tab(_, slot)) => Some((slot, colors.tab_drop)),
         _ => None,
     };
     let mut bars = Vec::new();
     for (slot, rect) in geometry.slots() {
-        let (color, width) = if drop_target == Some(slot) {
-            (colors.drop_target, OVERLAY_HIGHLIGHT_WIDTH)
+        let (color, width) = if let Some((_, color)) = drop_target.filter(|(target, _)| *target == slot) {
+            (color, OVERLAY_HIGHLIGHT_WIDTH)
         } else if hovered == Some(slot) {
             (colors.hovered_leaf, OVERLAY_HIGHLIGHT_WIDTH)
         } else if layout.assignment(slot).is_some() {

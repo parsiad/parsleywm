@@ -9,6 +9,7 @@ pub struct Client {
     pub workspace: usize,
     pub floating_rect: Rect,
     pub fullscreen: bool,
+    pub mapped: bool,
 }
 
 pub struct Workspaces {
@@ -23,8 +24,8 @@ pub struct Transfer {
 }
 
 impl Workspaces {
-    pub fn new(count: usize, current: usize) -> Self {
-        let entries = (0..count).map(|_| Workspace::default()).collect();
+    pub fn new(count: usize, current: usize, float_overflow: bool) -> Self {
+        let entries = (0..count).map(|_| Workspace { float_overflow, ..Workspace::default() }).collect();
         Self { entries, current, clients: HashMap::new() }
     }
 
@@ -65,7 +66,7 @@ impl Workspaces {
         Some(std::mem::replace(&mut self.current, target))
     }
 
-    /// Keep floating windows floating. A tile also floats when the destination is full.
+    /// Keep floating windows floating. Incoming tiles follow the destination overflow policy.
     pub fn send(&mut self, window: WindowId, target: usize) -> Option<Transfer> {
         let client = self.clients.get_mut(&window)?;
         let source = client.workspace;
@@ -82,20 +83,21 @@ impl Workspaces {
 #[derive(Default)]
 pub struct Workspace {
     pub layout: Layout,
+    float_overflow: bool,
     pub focused_window: Option<WindowId>,
 }
 
 #[derive(Debug, PartialEq)]
 pub enum SlotChange {
     Unchanged,
-    Applied { evicted: Option<WindowId> },
+    Applied { evicted: Vec<WindowId> },
 }
 
 impl Workspace {
     /// Expected limits on an interactive edit leave the workspace unchanged.
     pub fn edit_slot(&mut self, slot: SlotId, edit: SlotEdit) -> Result<SlotChange, LayoutError> {
         let result = match edit {
-            SlotEdit::Split(arrangement) => self.layout.split_slot(slot, arrangement).map(|_| None),
+            SlotEdit::Split(arrangement) => self.layout.split_slot(slot, arrangement).map(|_| Vec::new()),
             SlotEdit::Delete { only_empty: true } if self.layout.assignment(slot).is_some() => {
                 return Ok(SlotChange::Unchanged);
             }
@@ -108,12 +110,9 @@ impl Workspace {
         }
     }
 
-    pub fn focus_window(&mut self, window: WindowId) -> Result<(), LayoutError> {
-        if let Some(slot) = self.layout.slot_for_window(window) {
-            self.layout.focus_slot(slot)?;
-        }
+    pub fn focus_window(&mut self, window: WindowId) {
+        self.layout.activate(window);
         self.focused_window = Some(window);
-        Ok(())
     }
 
     pub fn focus_direction(&mut self, direction: Direction, geometry: &LayoutGeometry) {
@@ -141,8 +140,20 @@ impl Workspace {
         if !tiled {
             return None;
         }
+        self.tile(window, preferred)
+    }
+
+    pub fn tile(&mut self, window: WindowId, preferred: Option<SlotId>) -> Option<SlotId> {
         let slot = preferred.unwrap_or_else(|| self.layout.focused_slot());
-        self.layout.assign_to_empty(window, Some(slot))
+        if let Some(empty) = self.layout.assign_to_empty(window, Some(slot)) {
+            return Some(empty);
+        }
+        if self.float_overflow {
+            return None;
+        }
+        let focused = self.layout.focused_slot();
+        self.layout.move_tab(window, focused, None).expect("focused slot exists");
+        Some(focused)
     }
 }
 
@@ -158,13 +169,13 @@ mod tests {
         let left = workspace.layout.focused_slot();
         let split = SlotEdit::Split(Arrangement::Columns);
         for _ in 0..4 {
-            assert_eq!(workspace.edit_slot(left, split), Ok(Applied { evicted: None }));
+            assert_eq!(workspace.edit_slot(left, split), Ok(Applied { evicted: vec![] }));
         }
         let right = *workspace.layout.tree().slots().last().unwrap();
         workspace.layout.focus_slot(right).unwrap();
         assert_eq!(workspace.edit_slot(left, split), Ok(Unchanged));
         assert_eq!(workspace.layout.focused_slot(), right);
-        assert_eq!(workspace.edit_slot(right, split), Ok(Applied { evicted: None }));
+        assert_eq!(workspace.edit_slot(right, split), Ok(Applied { evicted: vec![] }));
         assert_eq!(workspace.layout.tree().slots().len(), 6);
     }
 
@@ -189,8 +200,8 @@ mod tests {
     }
 
     #[test]
-    fn incoming_tiles_use_spare_slots_then_float_without_evicting_anyone() {
-        let mut workspace = Workspace::default();
+    fn optional_floating_overflow_preserves_all_tiles() {
+        let mut workspace = Workspace { float_overflow: true, ..Workspace::default() };
         let first = workspace.layout.focused_slot();
         let second = workspace.layout.split_focused(Arrangement::Columns).unwrap();
         workspace.attach(WindowId(1), true, Some(first));
@@ -217,9 +228,10 @@ mod tests {
     #[test]
     fn sending_to_a_full_workspace_restores_floating_geometry_unless_fullscreen() {
         for fullscreen in [false, true] {
-            let mut workspaces = Workspaces::new(2, 0);
+            let mut workspaces = Workspaces::new(2, 0, true);
             for workspace in 0..2 {
-                let client = Client { workspace, floating_rect: Rect::new(20, 30, 200, 100), fullscreen };
+                let client =
+                    Client { mapped: false, workspace, floating_rect: Rect::new(20, 30, 200, 100), fullscreen };
                 workspaces.manage(WindowId(workspace as u32), client, true, None);
             }
             assert!(workspaces.send(WindowId(0), 2).is_none());
@@ -245,10 +257,54 @@ mod tests {
         let force = SlotEdit::Delete { only_empty: false };
         assert_eq!(workspace.edit_slot(first, safe), Ok(Unchanged));
         assert_eq!(workspace.layout.assignment(first), Some(WindowId(1)));
-        assert_eq!(workspace.edit_slot(first, force), Ok(Applied { evicted: Some(WindowId(1)) }));
+        assert_eq!(workspace.edit_slot(first, force), Ok(Applied { evicted: vec![WindowId(1)] }));
         assert_eq!(workspace.edit_slot(second, safe), Ok(Unchanged));
         let third = workspace.layout.split_focused(Arrangement::Rows).unwrap();
-        assert_eq!(workspace.edit_slot(third, safe), Ok(Applied { evicted: None }));
+        assert_eq!(workspace.edit_slot(third, safe), Ok(Applied { evicted: vec![] }));
         assert_eq!(workspace.layout.tree().slots(), [second]);
+    }
+
+    #[test]
+    fn overflow_uses_focused_slot_even_when_pointer_is_elsewhere() {
+        let mut ws = Workspace::default();
+        let left = ws.layout.focused_slot();
+        let right = ws.layout.split_focused(Arrangement::Columns).unwrap();
+        let [a, b, c, d] = [1, 2, 3, 4].map(WindowId);
+        ws.attach(a, true, Some(left));
+        ws.attach(b, true, Some(left));
+        assert_eq!(ws.layout.focused_slot(), right);
+        ws.attach(c, true, Some(left));
+        ws.attach(d, false, Some(right));
+        assert_eq!(ws.layout.tabs(left), &[a]);
+        assert_eq!(ws.layout.tabs(right), &[b, c]);
+        assert_eq!(ws.focused_window, Some(d));
+        ws.detach(d);
+        assert_eq!(ws.focused_window, Some(c));
+        ws.detach(c);
+        assert_eq!(ws.focused_window, Some(b));
+        ws.detach(b);
+        assert_eq!(ws.focused_window, None);
+        assert_eq!(ws.layout.focused_slot(), right);
+    }
+
+    #[test]
+    fn send_active_tab_reveals_sibling_and_joins_full_destination() {
+        let mut state = Workspaces::new(2, 0, false);
+        let [a, b, c] = [1, 2, 3].map(WindowId);
+        for (id, workspace) in [(a, 0), (b, 0), (c, 1)] {
+            state.manage(
+                id,
+                Client { workspace, floating_rect: Rect::new(0, 0, 100, 50), fullscreen: false, mapped: false },
+                true,
+                None,
+            );
+        }
+        assert!(!state.send(b, 1).unwrap().restore_floating);
+        assert_eq!(state.active().focused_window, Some(a));
+        state.switch(1);
+        let ws = state.active();
+        assert_eq!(ws.focused_window, Some(b));
+        assert_eq!(ws.layout.tabs(ws.layout.focused_slot()), &[c, b]);
+        assert_eq!(ws.layout.inactive_tabs().collect::<Vec<_>>(), [c]);
     }
 }
